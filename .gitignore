@@ -15,3 +15,5 @@ data/
 results/
 
 *.ipynb
+.env
+log.txt
