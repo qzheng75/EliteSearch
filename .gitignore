@@ -17,3 +17,4 @@ results/
 *.ipynb
 .env
 log.txt
+.claude/
