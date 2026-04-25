@@ -1,0 +1,36 @@
+[project]
+name = "elitesearch"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "ase<3.27",
+    "chgnet>=0.4.2",
+    "dscribe>=2.1.2",
+    "mp-api>=0.46.0",
+    "numpy>=2.4.4",
+    "openai>=2.31.0",
+    "pandas>=3.0.2",
+    "pydantic>=2.12.5",
+    "pymatgen>=2026.3.23",
+    "python-dotenv>=1.2.2",
+    "scikit-learn>=1.8.0",
+    "torch>=2.6.0",
+    "tqdm>=4.67.3",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/elitesearch", "src/sun_eval"]
+
+[tool.uv.sources]
+torch = [{ index = "pytorch-cu124" }]
+
+[[tool.uv.index]]
+name = "pytorch-cu124"
+url = "https://download.pytorch.org/whl/cu124"
+explicit = true
