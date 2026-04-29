@@ -18,3 +18,5 @@ results/
 .env
 log.txt
 .claude/
+MatLLMEvo-ICL/
+*.pdf
