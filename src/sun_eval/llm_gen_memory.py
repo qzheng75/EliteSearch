@@ -34,7 +34,9 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import os
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pandas as pd
@@ -65,6 +67,20 @@ from sun_eval.trajectory_memory import (
 )
 
 log = logging.getLogger(__name__)
+
+# Columns written by `run()` to results.csv (keep in sync with ``_evaluate``).
+_RECORD_CSV_COLUMNS = (
+    "index",
+    "space_group_symbol",
+    "space_group_number",
+    "cif_str",
+    "valid",
+    "reason",
+    "e_above_hull",
+    "is_unique",
+    "is_sun",
+    "structure_json",
+)
 
 
 # ── Prompt building ──────────────────────────────────────────────────────────
@@ -173,34 +189,91 @@ def _generate(
     user_prompt: str,
     model: str,
     temperature: float,
+    max_completion_tokens: int,
 ):
-    try:
-        resp = client.beta.chat.completions.parse(
-            model=model,
-            messages=[
+    """Structured batch generation with an explicit completion budget.
+
+    Without ``max_completion_tokens``, long batches of lattice+site JSON hit
+    the API default ceiling and truncate to fewer structures (~10–14)
+    silently — which deflates ``n_generated`` downstream.
+    """
+    msg_payload = (
+        lambda user_text: (
+            [
                 {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt},
-            ],
+                {"role": "user", "content": user_text},
+            ]
+        )
+    )
+
+    def _completion_kwargs(include_tokens: bool) -> dict[str, Any]:
+        d: dict[str, Any] = {
+            "model": model,
+            "temperature": temperature,
+        }
+        if include_tokens:
+            d["max_completion_tokens"] = max_completion_tokens
+        else:
+            d["max_tokens"] = min(max_completion_tokens, 128000)
+        return d
+
+    def _run_parse(include_tokens_kw: bool) -> list[Any]:
+        resp = client.beta.chat.completions.parse(
+            messages=msg_payload(user_prompt),
             response_format=BatchStructureOutput,
-            temperature=temperature,
+            **_completion_kwargs(include_tokens_kw),
         )
         parsed = resp.choices[0].message.parsed
         return parsed.structures if parsed else []
+
+    try:
+        return _run_parse(True)
+    except TypeError as exc:
+        if "max_completion_tokens" in str(exc) or "unexpected keyword" in str(
+            exc,
+        ).lower():
+            log.warning(
+                "[llm] SDK rejected max_completion_tokens; retrying with max_tokens="
+                "%s.",
+                max_completion_tokens,
+            )
+            try:
+                return _run_parse(False)
+            except Exception as exc2:
+                log.warning(
+                    "Structured output failed (%s); falling back to JSON mode.",
+                    exc2,
+                )
+        else:
+            log.warning(
+                "Structured output failed (%s); falling back to JSON mode.",
+                exc,
+            )
     except Exception as exc:
         log.warning(f"Structured output failed ({exc}); falling back to JSON mode.")
-        schema_str = json.dumps(BatchStructureOutput.model_json_schema())
+
+    schema_str = json.dumps(BatchStructureOutput.model_json_schema())
+    user_ext = (
+        user_prompt + f"\n\nRespond with valid JSON matching this schema:\n{schema_str}"
+    )
+
+    try:
         resp = client.chat.completions.create(
-            model=model,
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt
-                    + f"\n\nRespond with valid JSON matching this schema:\n{schema_str}"},
-            ],
+            messages=msg_payload(user_ext),
             response_format={"type": "json_object"},
-            temperature=temperature,
+            **_completion_kwargs(True),
         )
-        data = json.loads(resp.choices[0].message.content)
-        return BatchStructureOutput.model_validate(data).structures
+    except TypeError:
+        resp = client.chat.completions.create(
+            messages=msg_payload(user_ext),
+            response_format={"type": "json_object"},
+            **_completion_kwargs(False),
+        )
+    raw = resp.choices[0].message.content
+    if not raw:
+        return []
+    data = json.loads(raw)
+    return BatchStructureOutput.model_validate(data).structures
 
 
 # ── Main pipeline ────────────────────────────────────────────────────────────
@@ -246,7 +319,20 @@ def run(
     max_llm_calls: int | None = None,
     mlip: str = "chgnet",
     mattersim_ckpt: str | None = None,
+    max_completion_tokens: int | None = None,
+    *,
+    prebuilt_bundle: dict | None = None,
+    ehull_calc: "EHullCalculator | None" = None,
+    energy_fn=None,
 ) -> pd.DataFrame:
+    """Memory-ICL SUN agent.
+
+    ``prebuilt_bundle``/``ehull_calc``/``energy_fn`` are escape hatches for
+    ablation drivers that want to (a) inject a custom memory bundle (e.g.
+    no hard negatives, random hard negatives, no family clustering) and
+    (b) share an already-loaded PPD / MLIP across many calls instead of
+    paying the load cost per (composition, condition) combination.
+    """
     log.info(f"=== SUN Memory Agent ({mlip}): {composition} ===")
     if constraints and not constraints.empty:
         log.info(f"  Constraints: {constraints.summary()}")
@@ -255,16 +341,36 @@ def run(
     if max_llm_calls is not None:
         log.info(f"  Budget: stop after {max_llm_calls} LLM calls.")
 
-    # Build memory bundle via the ported trajectory_memory module.
-    bundle = build_memory_bundle(
-        generated_csv=generated_csv,
-        archive_csv=archive_csv,
-        compound=composition,
-        top_k=top_k,
-        worst_k=worst_k,
-        structure_stage=structure_stage,
-        hard_negative_min_gap=hard_negative_min_gap,
+    _max_ct = (
+        max_completion_tokens
+        if max_completion_tokens is not None
+        else min(128000, max(16384, batch_size * 3500))
     )
+    if not os.getenv("ELITESEARCH_NO_COMPLETION_CAP"):
+        _cap = int(os.getenv("OPENAI_CHAT_OUT_CAP", "16384"))
+        if _max_ct > _cap:
+            log.warning(
+                "  Capping max_completion_tokens %s → %s "
+                "(gpt-4o-mini and many chat models reject larger values; "
+                "raise OPENAI_CHAT_OUT_CAP or set ELITESEARCH_NO_COMPLETION_CAP=1).",
+                _max_ct,
+                _cap,
+            )
+            _max_ct = _cap
+    log.info("  LLM max_completion_tokens=%s (None → auto from batch_size)", _max_ct)
+
+    if prebuilt_bundle is None:
+        bundle = build_memory_bundle(
+            generated_csv=generated_csv,
+            archive_csv=archive_csv,
+            compound=composition,
+            top_k=top_k,
+            worst_k=worst_k,
+            structure_stage=structure_stage,
+            hard_negative_min_gap=hard_negative_min_gap,
+        )
+    else:
+        bundle = prebuilt_bundle
     log.info(
         f"  Memory: {bundle['selected_top_k']} anchors + "
         f"{bundle['selected_worst_k']} hard negatives, "
@@ -277,7 +383,6 @@ def run(
     )
     archive_ref_structures = _load_archive_reference_structures(archive_csv)
 
-    # Artefact paths.
     output_path = Path(output_csv)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     stem = output_path.with_suffix("")
@@ -292,14 +397,14 @@ def run(
         primitive_cell=True, scale=True, attempt_supercell=False,
     )
 
-    # Evaluator set up early so we can interleave scoring with generation
-    # and honour the max_structures budget.
     apply_mp2020 = mlip == "mattersim"
-    ehull_calc = EHullCalculator(ppd_path, apply_mp2020_correction=apply_mp2020)
-    if mlip == "chgnet":
-        energy_fn = make_chgnet_energy_fn(device=device)
-    else:
-        energy_fn = make_mattersim_energy_fn(device=device, load_path=mattersim_ckpt)
+    if ehull_calc is None:
+        ehull_calc = EHullCalculator(ppd_path, apply_mp2020_correction=apply_mp2020)
+    if energy_fn is None:
+        if mlip == "chgnet":
+            energy_fn = make_chgnet_energy_fn(device=device)
+        else:
+            energy_fn = make_mattersim_energy_fn(device=device, load_path=mattersim_ckpt)
 
     unrelaxed_xyz_path = stem.with_name(stem.name + "_unrelaxed.xyz")
     relaxed_xyz_path = stem.with_name(stem.name + "_relaxed.xyz")
@@ -393,11 +498,18 @@ def run(
     n_valid = 0
     budget_hit: str | None = None
 
-    def _budget_exhausted() -> str | None:
+    def _budget_exhausted(*, structures_only: bool = False) -> str | None:
+        """Structures-only skips the LLM-call cap so one API response can emit
+        up to ``batch_size`` candidates before we consider the LLM budget
+        exhausted."""
         if max_structures is not None and n_valid >= max_structures:
             return f"reached {n_valid} valid structures (≥ {max_structures})"
-        if max_llm_calls is not None and llm_calls >= max_llm_calls:
-            return f"reached {llm_calls} LLM calls (≥ {max_llm_calls})"
+        if not structures_only:
+            if max_llm_calls is not None and llm_calls >= max_llm_calls:
+                return (
+                    f"reached {llm_calls} LLM calls "
+                    f"(≥ {max_llm_calls})"
+                )
         return None
 
     for prompt_index in range(1, n_prompts + 1):
@@ -430,11 +542,19 @@ def run(
             try:
                 raw_batch = _generate(
                     client, system_prompt, user_prompt, model, temperature,
+                    max_completion_tokens=_max_ct,
                 )
             except Exception as exc:
                 log.warning(f"Generation failed: {exc}")
                 raw_batch = []
             llm_calls += 1
+
+            if len(raw_batch) < batch_size:
+                log.warning(
+                    "[llm] Model returned %d structures (requested %d). "
+                    "If this persists, raise max_completion_tokens or shorten memory.",
+                    len(raw_batch), batch_size,
+                )
 
             (run_dir / f"prompt_{prompt_index:03d}_attempt_{attempt_index}.txt").write_text(
                 system_prompt + "\n\n---\n\n" + user_prompt,
@@ -443,6 +563,7 @@ def run(
 
             kept_this_attempt = 0
             evaluated_this_attempt = 0
+            skipped_batch_duplicate = 0
             for raw in raw_batch:
                 try:
                     struct = parse_poscar_string(assemble_poscar(composition, raw))
@@ -464,6 +585,7 @@ def run(
                     except Exception:
                         pass
                 if is_dup:
+                    skipped_batch_duplicate += 1
                     continue
 
                 rec, is_val = _evaluate(raw, next_index)
@@ -490,14 +612,17 @@ def run(
                 next_index += 1
                 kept_this_attempt += 1
 
-                budget_hit = _budget_exhausted()
+                budget_hit = _budget_exhausted(structures_only=True)
                 if budget_hit:
                     break
 
             prompt_manifest.append({
                 "prompt_index": prompt_index,
                 "attempt_index": attempt_index,
+                "batch_size_requested": batch_size,
+                "max_completion_tokens": _max_ct,
                 "parsed": len(raw_batch),
+                "skipped_batch_duplicate": skipped_batch_duplicate,
                 "accepted_new": kept_this_attempt,
                 "evaluated": evaluated_this_attempt,
                 "llm_calls_so_far": llm_calls,
@@ -527,6 +652,9 @@ def run(
 
     if not records:
         log.warning("No structures produced.")
+        pd.DataFrame(columns=list(_RECORD_CSV_COLUMNS)).to_csv(
+            output_csv, index=False
+        )
         return pd.DataFrame()
 
     df = pd.DataFrame(records)
@@ -631,6 +759,10 @@ def parse_args() -> argparse.Namespace:
         help="Optional MatterSim checkpoint path (ignored for --mlip chgnet).",
     )
     p.add_argument(
+        "--max_completion_tokens", type=int, default=None,
+        help="Hard cap on completion tokens; default auto from --batch_size.",
+    )
+    p.add_argument(
         "--spacegroup", nargs="+", default=None,
         help="Allowed space group(s), by symbol (e.g. Fm-3m) or number (e.g. 225).",
     )
@@ -677,6 +809,7 @@ def main(args: argparse.Namespace) -> None:
         max_llm_calls=args.max_llm_calls,
         mlip=args.mlip,
         mattersim_ckpt=args.mattersim_ckpt,
+        max_completion_tokens=args.max_completion_tokens,
     )
 
 
